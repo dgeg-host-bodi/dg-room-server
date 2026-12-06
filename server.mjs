@@ -13,6 +13,9 @@ import crypto from 'node:crypto';
 import { seed } from './schema.mjs';
 
 const PORT = Number(process.env.PORT || 7860);
+// persistent store: a Railway volume mounted at /data keeps rooms, accounts and the weekly
+// board across restarts and deploys. Falls back to RAM when /data is not mounted (local runs).
+const DB_FILE = process.env.DG_DB || (fs.existsSync('/data') ? '/data/dg.db' : ':memory:');
 const DG_SIG = process.env.DG_SIG || 'dg-self-' + crypto.randomBytes(12).toString('hex');
 const STATIC_DIR = process.env.DG_STATIC || '';
 
@@ -20,7 +23,7 @@ const conv = a => a.map(v => v === undefined ? null : (typeof v === 'boolean' ? 
 
 /* ---------------- D1 shim: enough of the D1 API for the Pages Function ---------------- */
 function mkD1() {
-  const db = new DatabaseSync(':memory:');
+  const db = new DatabaseSync(DB_FILE);
   seed(db);
   const stmt = (sql, args) => {
     const has = args && args.length;
@@ -125,7 +128,7 @@ globalThis.Response = class extends _Resp {
 class DoInstance {
   constructor(name, Cls, env) {
     this.name = name; this.env = env;
-    this.sqlite = new DatabaseSync(':memory:');
+    this.sqlite = new DatabaseSync(DB_FILE);
     seed(this.sqlite);
     this.storage = new Storage(this);
     this.socks = new Set();
@@ -157,12 +160,17 @@ function getInst(name, Cls) {
 }
 
 /* ---------------- modules ---------------- */
-const { onRequest } = await import('./api.mjs');
+const { onRequest, botSweep } = await import('./api.mjs');
 const worker = (await import('./worker.mjs')).default;
 const { RoomDO } = await import('./room.mjs');
 
 const env = {
   DG_SIG,
+  /* the OAuth hop lives on this server now: the page on pages.dev starts the sign-in here */
+  GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
+  GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET || '',
+  FACEBOOK_APP_ID: process.env.FACEBOOK_APP_ID || '',
+  FACEBOOK_APP_SECRET: process.env.FACEBOOK_APP_SECRET || '',
   DG_D: '',
   STATS_KEY: '',
   DB: mkD1(),
@@ -191,11 +199,23 @@ async function route(rq, url) {
   return worker.fetch(rq, env);
 }
 
+/* The page stays on draw-guess-eg.pages.dev and talks to this host cross-origin, so every
+   /api response has to carry the CORS headers the browser insists on. Only our own page
+   origins are answered; anything else gets no header and the browser blocks it. */
+const CORS_ALLOW = /^https:\/\/([a-z0-9-]+\.)?draw-guess-eg\.pages\.dev$/i;
+const LOCAL_ALLOW = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const corsOrigin = (o) => ((CORS_ALLOW.test(o || '') || LOCAL_ALLOW.test(o || '')) ? o : '');
+/* the page's fetch wrapper sends credentials, so the preflight must say credentials are allowed */
+const CORS_HEADERS = { 'access-control-allow-headers': 'content-type,x-dg-pid,x-dg-tok,x-dg-wstok', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-max-age': '86400', 'access-control-allow-credentials': 'true', vary: 'Origin' };
+
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml' };
 
 const server = http.createServer(async (req, res) => {
   try {
-    const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+    /* Railway ends TLS at its proxy, so the request itself arrives over http. Trust the proxy's
+       scheme header or every origin we build (OAuth redirect_uri, post-login redirects) comes out http. */
+    const _proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+    const url = new URL(req.url, _proto + '://' + (req.headers.host || 'localhost'));
     if (STATIC_DIR && (req.method === 'GET' || req.method === 'HEAD') && !url.pathname.startsWith('/api/')) {
       let f = path.join(STATIC_DIR, decodeURIComponent(url.pathname));
       if (url.pathname === '/' || url.pathname === '') f = path.join(STATIC_DIR, 'index.html');
@@ -210,6 +230,11 @@ const server = http.createServer(async (req, res) => {
       let out; try { out = inst.sqlite.prepare(q).all(); } catch (e) { out = { error: e.message }; }
       res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(out));
     }
+    const co = corsOrigin(req.headers.origin || '');
+    if (url.pathname.startsWith('/api/') && req.method === 'OPTIONS') {
+      res.writeHead(204, co ? Object.assign({ 'access-control-allow-origin': co }, CORS_HEADERS) : { vary: 'Origin' });
+      return res.end();
+    }
     const body = (req.method === 'GET' || req.method === 'HEAD') ? undefined : await readBody(req);
     const rq = new Request(url, { method: req.method, headers: req.headers, body });
     const out = await route(rq, url);
@@ -217,6 +242,7 @@ const server = http.createServer(async (req, res) => {
     out.headers.forEach((v, k) => { if (k.toLowerCase() !== 'set-cookie') h[k] = v; });
     const sc = out.headers.getSetCookie ? out.headers.getSetCookie() : [];
     if (sc.length) h['set-cookie'] = sc;
+    if (co && url.pathname.startsWith('/api/')) Object.assign(h, { 'access-control-allow-origin': co }, CORS_HEADERS);
     if (out.status >= 400) console.error('http-deny', out.status, url.pathname);
     res.writeHead(out.status, h);
     res.end(Buffer.from(await out.arrayBuffer()));
@@ -229,7 +255,10 @@ const server = http.createServer(async (req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 server.on('upgrade', async (req, socket, head) => {
   try {
-    const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+    /* Railway ends TLS at its proxy, so the request itself arrives over http. Trust the proxy's
+       scheme header or every origin we build (OAuth redirect_uri, post-login redirects) comes out http. */
+    const _proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+    const url = new URL(req.url, _proto + '://' + (req.headers.host || 'localhost'));
     const rq = new Request(url, { method: 'GET', headers: req.headers });
     const out = await route(rq, url);
     const ws0 = out && out.webSocket;
@@ -259,3 +288,11 @@ process.on('uncaughtException', (e) => console.error('uncaught', e && (e.stack |
 process.on('unhandledRejection', (e) => console.error('unhandled', e && (e.stack || e.message)));
 
 server.listen(PORT, '0.0.0.0', () => console.log(JSON.stringify({ ev: 'listen', port: PORT, sig: DG_SIG.slice(0, 8) })));
+
+/* bots act on the server's clock, not on whoever happens to be polling */
+let _sweeping = false;
+setInterval(async () => {
+  if (_sweeping) return; _sweeping = true;
+  try { await botSweep(env); } catch (e) { console.error('botsweep', e && e.message); }
+  finally { _sweeping = false; }
+}, 2000);

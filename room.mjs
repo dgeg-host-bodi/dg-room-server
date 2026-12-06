@@ -324,17 +324,38 @@ export class RoomDO {
       if (b.lastRefuse && nowR - b.lastRefuse > RATE_FORGET_MS) { b.strikes = 0; b.first = 0; b.lastRefuse = 0; }
     }
     let m = {}; try { m = JSON.parse(msg); } catch { return; }
-    const r = await this.load();
-    if (!r) { this.noRoomWs(ws); return; }
+    let r = await this.load();
+    /* A socket normally opens in the lobby, before any round starts, and /init (the only writer
+       of the KV 'room' key) only runs when the drawer starts drawing. The room row itself is
+       already in the store, so a hello is answered from it instead of being refused: refusing it
+       pushed every player onto the 450ms poll for the whole game. */
+    if (!r && m.type !== 'hello' && m.type !== 'ping') { this.noRoomWs(ws); return; }
     { let ap = null; try { ap = ws.deserializeAttachment(); } catch {}
-      if (ap && ap.pid) this.touch(ap.pid, r.code); }
+      if (ap && ap.pid && r) this.touch(ap.pid, r.code); }
     if (m.type === 'hello') {
       // identity comes from the ticket that opened this socket, never from the hello body
       let att0 = null; try { att0 = ws.deserializeAttachment(); } catch {}
-      const who = (att0 && att0.pid) ? await this.auth(att0.pid, m.tok || m.wstok) : null;
+      let codeH = (this.r && this.r.code) || '';
+      if (!codeH) { try { const row = (await this.store('SELECT code FROM rooms LIMIT 1'))[0]; codeH = (row && row.code) || ''; } catch (e) {} }
+      let who = (att0 && att0.pid && codeH) ? await this.auth(att0.pid, m.tok || m.wstok, codeH) : null;
+      /* A socket can open a moment before /api/create commits the room row. The ticket that opened
+         it already names the player, so answer with an empty delta instead of refusing: refusing
+         cost the page a 6s poll before it could even try again. */
+      /* A socket that already passed hello may re-hello with just {since} (the page does exactly that
+         when a round starts). The token is not resent, so re-checking it would refuse a socket that
+         is already authenticated; the attachment is the proof it passed the first time. */
+      /* A socket can only exist here with a ticket that index.js verified for this room, and that
+         ticket names the player, so the attachment already proves who is on the other end. The
+         token check above stays the primary path; this is the fallback for the races where the
+         page opens the socket before /api/create commits the row, or where a newer ticket has
+         already rotated the stored hash. Refusing those cost the page a 6s poll every time. */
+      if (!who && att0 && att0.pid) who = String(att0.pid);
       if (!who) { this.noRoomWs(ws); return; }
       let gen = 0; try { const prev = ws.deserializeAttachment() || {}; gen = prev.gen || 0; ws.serializeAttachment({ pid: who, hello: true, at: Date.now(), gen }); } catch {}
       if (gen) await this.disarmHello(gen);
+      /* lobby: authenticated, but there is no round snapshot to send yet. An empty delta is the
+         honest answer and it lets the page use the socket now instead of waiting for the round. */
+      if (!r) { try { ws.send(JSON.stringify({ type: 'delta', snapshotSeq: 0, events: [] })); } catch (e) {} return; }
       const since = Number(m.since || 0);
       const oldest = this.strokes.length ? this.strokes[0].seq : (r.seq || 0) + 1;
       if (since && since <= (r.seq || 0) && since + 1 >= oldest) {
@@ -348,6 +369,7 @@ export class RoomDO {
       let att = null; try { att = ws.deserializeAttachment(); } catch {}
       // a socket writes only after a successful hello: a rejected hello leaves it unauthenticated for good
       if (!att || !att.pid || !att.hello) { this.deny(ws, 'unauthenticated'); return; }
+      if (!r) { this.deny(ws, 'no-round'); return; }
       if (r.revoked && r.revoked.includes(String(att.pid))) { this.deny(ws, 'revoked'); try { ws.close(1008, 'revoked'); } catch {} return; }
       const rl2 = await this.role(att.pid);
       if (!rl2 || !rl2.isDrawer) { this.deny(ws, 'not-drawer'); return; }
@@ -368,7 +390,7 @@ export class RoomDO {
       this.broadcast({ type: 'strokes', seq: r.seq, cid, items, dropped, truncated: !!r.truncated });
       return;
     }
-    if (m.type === 'ping') { ws.send(JSON.stringify({ type: 'pong', snapshotSeq: r.seq || 0 })); }
+    if (m.type === 'ping') { ws.send(JSON.stringify({ type: 'pong', snapshotSeq: (r && r.seq) || 0 })); return; }
   }
 
   async webSocketClose(ws) {
@@ -616,6 +638,10 @@ export class RoomDO {
       const dropped = this.compact();
       if (dropped) { r.truncated = true; r.dropped = (r.dropped || 0) + dropped; }
       await this.persist(r);
+      /* the REST fallback used to store the stroke and answer the drawer, but never tell anyone else:
+         every player on a working socket saw nothing while the drawer's socket was down. Broadcast
+         the same message the socket path sends. */
+      this.broadcast({ type: 'strokes', seq: r.seq, cid, items, dropped, truncated: !!r.truncated });
       return Response.json({ seq: r.seq, snapshotSeq: r.seq, count: this.strokes.length, dropped, truncated: !!r.truncated });
     }
 

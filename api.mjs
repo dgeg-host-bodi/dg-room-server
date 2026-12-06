@@ -243,6 +243,10 @@ async function awardCorrect(db,code,room,pid,name,t,ord,said,env){
 
 const PROV={google:{auth:'https://accounts.google.com/o/oauth2/v2/auth',token:'https://oauth2.googleapis.com/token',info:'https://openidconnect.googleapis.com/v1/userinfo',scope:'openid profile',idk:'GOOGLE_CLIENT_ID',sk:'GOOGLE_CLIENT_SECRET'},facebook:{auth:'https://www.facebook.com/v19.0/dialog/oauth',token:'https://graph.facebook.com/v19.0/oauth/access_token',info:'https://graph.facebook.com/me?fields=id,name,picture.type(large)',scope:'public_profile',idk:'FACEBOOK_APP_ID',sk:'FACEBOOK_APP_SECRET'}};
 const cookie=(req,k)=>{const m=(req.headers.get('cookie')||'').match(new RegExp('(?:^|; )'+k+'=([^;]*)'));return m?decodeURIComponent(m[1]):null};
+/* the page lives on pages.dev and this server on railway.app, so a sign-in that starts here must
+   come back to the page. Only our own page origins are accepted as a return target. */
+const RET_ALLOW=/^https:\/\/([a-z0-9-]+\.)?draw-guess-eg\.pages\.dev$|^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const retOk=(o)=>(RET_ALLOW.test(o||'')?String(o).replace(/\/+$/,''):'');
 const TITLES=[[20,'أسطورة الرسم 👑'],[8,'ملك الرسم 🎨'],[3,'فنان صاعد ✨'],[1,'أول فوز 🥇']];
 const titleOf=u=>{for(const [w,t] of TITLES) if(u.wins>=w) return t; return u.games>=5?'لاعب مخضرم 🎮':'لاعب جديد 🌱'};
 async function userFrom(db,req){const tk=cookie(req,'dg_s');if(!tk)return null;return await db.prepare('SELECT u.* FROM sessions s JOIN users u ON u.id=s.uid WHERE s.tok=?').bind(tk).first()}
@@ -257,19 +261,21 @@ async function authRoute(path,{request,env},db,url){
     return new Response(Uint8Array.from(atob(m2[2]),c=>c.charCodeAt(0)),{headers:{'content-type':m2[1],'cache-control':'public, max-age=60'}})}
   if(path==='me'){const u=await userFrom(db,request);return J2({user:u?pub(u):null})}
   if(path==='logout'){const tk=cookie(request,'dg_s');if(tk)await db.prepare('DELETE FROM sessions WHERE tok=?').bind(tk).run();return J2({ok:true},200,{'set-cookie':'dg_s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax'})}
+  if(path==='auth/claim'){const t3=url.searchParams.get('t')||'';const row3=t3?await db.prepare('SELECT uid,t FROM authtok WHERE tok=?').bind(t3).first():null;if(!row3||now()-row3.t>60000)return J2({error:'رابط الدخول انتهى، جرب تاني'},400);await db.prepare('DELETE FROM authtok WHERE tok=?').bind(t3).run();const tk3=rid(40)+rid(40);await db.prepare('INSERT INTO sessions(tok,uid,created) VALUES(?,?,?)').bind(tk3,row3.uid,now()).run();return J2({ok:true},200,{'set-cookie':'dg_s='+tk3+'; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=None'})}
   if(path==='auth/exchange'){const t2=url.searchParams.get('t')||'';const row=await db.prepare('SELECT uid,t FROM authtok WHERE tok=?').bind(t2).first();if(!row||now()-row.t>60000)return J2({error:'رابط الدخول انتهى، جرب تاني'},400);await db.prepare('DELETE FROM authtok WHERE tok=?').bind(t2).run();const tk2=rid(40)+rid(40);await db.prepare('INSERT INTO sessions(tok,uid,created) VALUES(?,?,?)').bind(tk2,row.uid,now()).run();return J2({ok:true},200,{'set-cookie':'dg_s='+tk2+'; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax'})}
   const m=path.match(/^auth\/(google|facebook)(\/callback)?$/); if(!m) return J2({error:'not found'},404);
   const P=PROV[m[1]],cid=env[P.idk],sec=env[P.sk];
   if(!cid||!sec) return Response.redirect(url.origin+'/?auth=off',302);
   const redirect=url.origin+'/api/auth/'+m[1]+'/callback';
-  if(!m[2]){const app=url.searchParams.get('app')==='1';const st=rid(24)+(app?'.a':'');const u=P.auth+'?'+new URLSearchParams({client_id:cid,redirect_uri:redirect,response_type:'code',scope:P.scope,state:st,prompt:'select_account'}).toString();
-    return new Response(null,{status:302,headers:{location:u,'set-cookie':'dg_st='+st+'; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax'}})}
+  if(!m[2]){const app=url.searchParams.get('app')==='1';const st=rid(24)+(app?'.a':'');const rt=retOk(url.searchParams.get('ret')||'');
+    const u=P.auth+'?'+new URLSearchParams({client_id:cid,redirect_uri:redirect,response_type:'code',scope:P.scope,state:st,prompt:'select_account'}).toString();
+    return new Response(null,{status:302,headers:{location:u,'set-cookie':'dg_st='+st+(rt?'|'+rt:'')+'; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax'}})}
   const code=url.searchParams.get('code');let st=url.searchParams.get('state')||'';
   const isApp=st.endsWith('.a'); if(isApp)st=st.slice(0,-2);
   // The cookie keeps the '.a' app suffix, so the comparison must strip it too. Comparing the
   // stripped state against the raw cookie made EVERY in-app sign-in fail, silently, and the
   // user just landed back in the game.
-  const ckRaw=cookie(request,'dg_st')||'';const ckApp=ckRaw.endsWith('.a');const ck=ckApp?ckRaw.slice(0,-2):ckRaw;
+  const _ckAll=cookie(request,'dg_st')||'';const _bar=_ckAll.indexOf('|');const ckRet=_bar>=0?_ckAll.slice(_bar+1):'';const ckRaw=_bar>=0?_ckAll.slice(0,_bar):_ckAll;const ckApp=ckRaw.endsWith('.a');const ck=ckApp?ckRaw.slice(0,-2):ckRaw;
   const bad=(why)=>Response.redirect(url.origin+'/?auth=fail&why='+why,302);
   if(url.searchParams.get('error')) return bad('denied');   // the user closed or refused the Google screen
   if(!code||!st||!ck||st!==ck||ckApp!==isApp) return bad('state');
@@ -283,6 +289,8 @@ async function authRoute(path,{request,env},db,url){
     if(!u){const id=rid(12);await db.prepare('INSERT INTO users(id,provider,sub,name,avatar,games,wins,points,best,created) VALUES(?,?,?,?,?,0,0,0,0,?)').bind(id,m[1],sub,nm,av,now()).run();u={id}}
     else await db.prepare('UPDATE users SET avatar=? WHERE id=?').bind(av,u.id).run();
     if(isApp){const et=rid(32);await db.prepare('INSERT INTO authtok(tok,uid,t) VALUES(?,?,?)').bind(et,u.id,now()).run();return new Response(null,{status:302,headers:{location:'drawguess://auth?t='+et,'set-cookie':'dg_st=; Path=/; Max-Age=0'}})}
+    if(ckRet){const et=rid(32);await db.prepare('INSERT INTO authtok(tok,uid,t) VALUES(?,?,?)').bind(et,u.id,now()).run();
+      const h2=new Headers({location:ckRet+'/?auth=t&t='+et});h2.append('set-cookie','dg_st=; Path=/; Max-Age=0');return new Response(null,{status:302,headers:h2})}
     const tok=rid(40)+rid(40);await db.prepare('INSERT INTO sessions(tok,uid,created) VALUES(?,?,?)').bind(tok,u.id,now()).run();
     const h=new Headers({location:url.origin+'/?auth=ok'});h.append('set-cookie','dg_s='+tok+'; Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=Lax');h.append('set-cookie','dg_st=; Path=/; Max-Age=0');
     return new Response(null,{status:302,headers:h});
@@ -529,9 +537,12 @@ async function onRequest0(ctx) {
     // 'av' was missing here, so every /api/av request fell through to the generic 404 and no
     // uploaded avatar could ever load (broken image / empty circle in every avatar spot).
     if (path==='av'||path==='me'||path==='logout'||path.startsWith('auth/')) return await authRoute(path,{request,env},db,url);
+    // Public board: the name the player plays under (results.name), never the account name in
+    // users.name, and no photo. users.name/avatar is the signed-in identity (Google name + photo)
+    // and this endpoint is served to anyone, signed in or not.
     if (path==='top'){const wk=weekKey();const wkStart=Date.parse(wk+'T00:00:00Z')-2*3600*1000;
-      const rs=(await db.prepare("SELECT u.name,u.avatar,u.streak,SUM(r.score) wpoints,SUM(r.won) wins,COUNT(*) games FROM results r JOIN matches m ON m.code=r.code AND m.match_id=r.match_id JOIN users u ON u.id=r.uid WHERE r.uid IS NOT NULL AND m.ended_at>=? GROUP BY r.uid ORDER BY wpoints DESC LIMIT 10").bind(wkStart).all()).results;
-      return J({week:wk,top:rs.map(u=>({name:u.name,avatar:u.avatar,wpoints:u.wpoints,streak:u.streak||0,title:titleOf(u)}))})}
+      const rs=(await db.prepare("SELECT r.name,u.streak,SUM(r.score) wpoints,SUM(r.won) wins,COUNT(*) games FROM results r JOIN matches m ON m.code=r.code AND m.match_id=r.match_id JOIN users u ON u.id=r.uid WHERE r.uid IS NOT NULL AND m.ended_at>=? GROUP BY r.uid ORDER BY wpoints DESC LIMIT 10").bind(wkStart).all()).results;
+      return J({week:wk,top:rs.map(u=>({name:(''+(u.name||'')).trim()||'لاعب',wpoints:u.wpoints,streak:u.streak||0,title:titleOf(u)}))})}
     if (path === 'share') {
       try{ if(!isTest) await db.prepare("INSERT INTO stats(k,v) VALUES('shares',1) ON CONFLICT(k) DO UPDATE SET v=v+1").run(); }catch(e){}
       return J({ok:true});
@@ -559,7 +570,8 @@ async function onRequest0(ctx) {
     if (path === 'rooms') {
       if (await rl(db,'r:'+ipOf(request),40,60000)) return J({error:'استنى شوية'},429);
       const t=now();
-      await db.prepare("UPDATE rooms SET phase='closed',ver=ver+1 WHERE pub=1 AND phase!='closed' AND NOT EXISTS(SELECT 1 FROM players p WHERE p.code=rooms.code AND (p.bot IS NULL OR p.bot=0) AND p.last_seen>?)").bind(t-90000).run();
+      /* a room must survive a phone in a pocket: only close a public room after 3 hours with nobody seen */
+      await db.prepare("UPDATE rooms SET phase='closed',ver=ver+1 WHERE pub=1 AND phase!='closed' AND NOT EXISTS(SELECT 1 FROM players p WHERE p.code=rooms.code AND (p.bot IS NULL OR p.bot=0) AND p.last_seen>?)").bind(t-10800000).run();
       const rs=(await db.prepare("SELECT r.code,r.rname,r.phase,r.mode,(SELECT COUNT(*) FROM players p WHERE p.code=r.code AND (p.bot IS NULL OR p.bot=0) AND p.last_seen>?) n FROM rooms r WHERE r.pub=1 AND r.phase='lobby' AND EXISTS(SELECT 1 FROM players hp WHERE hp.code=r.code AND hp.pid=r.host AND hp.last_seen>?) ORDER BY r.touched DESC LIMIT 20").bind(t-60000,t-90000).all()).results;
       return J({rooms:rs.filter(r=>r.n>0).slice(0,10).map(r=>({code:r.code,name:r.rname||('غرفة '+r.code),n:r.n,phase:r.phase,mode:r.mode||'classic'}))});
     }
@@ -645,9 +657,10 @@ async function onRequest0(ctx) {
       return J({ok:true});
     }
     if (path === 'pcard') {
-      const row=await db.prepare('SELECT name,avatar,games,wins,points,streak FROM users WHERE id=?').bind((''+(q.uid||'')).slice(0,80)).first();
+      // same rule as the board: a player's card carries stats only, never the account name or photo
+      const row=await db.prepare('SELECT games,wins,points,streak,(SELECT name FROM results WHERE uid=users.id ORDER BY rowid DESC LIMIT 1) dname FROM users WHERE id=?').bind((''+(q.uid||'')).slice(0,80)).first();
       if(!row) return J({card:null});
-      return J({card:{name:row.name,avatar:/^https:\/\//.test(row.avatar||'')?row.avatar:null,games:row.games,wins:row.wins,points:row.points,streak:row.streak||0}});
+      return J({card:{name:(''+(row.dname||'')).trim()||'لاعب',avatar:null,games:row.games,wins:row.wins,points:row.points,streak:row.streak||0}});
     }
     const sess = await userFrom(db,request);
     if (path === 'create') {
@@ -666,11 +679,11 @@ async function onRequest0(ctx) {
         const ex=await db.prepare('SELECT code FROM rooms WHERE code=?').bind(wc).first();
         if (ex) return J({error:'الكود ده متاخد، جرب تاني'},400);
         code=wc; }
-      const old = t - 6*3600*1000;
+      const old = t - 24*3600*1000;
       let doClean=true;
       try{ const st=await db.prepare("SELECT v FROM stats WHERE k='cl'").first(); doClean=!(st&&t-(+st.v)<600000); }catch(e){ doClean=true; }
       if(doClean){
-      const dead=(await db.prepare("SELECT code FROM rooms WHERE (phase='closed' AND touched<?) OR (touched<? AND NOT EXISTS(SELECT 1 FROM players p WHERE p.code=rooms.code AND (p.bot IS NULL OR p.bot=0) AND p.last_seen>?)) LIMIT 60").bind(t-90000,t-600000,t-180000).all()).results.map(r=>r.code);
+      const dead=(await db.prepare("SELECT code FROM rooms WHERE (phase='closed' AND touched<?) OR (touched<? AND NOT EXISTS(SELECT 1 FROM players p WHERE p.code=rooms.code AND (p.bot IS NULL OR p.bot=0) AND p.last_seen>?)) LIMIT 60").bind(t-7200000,t-43200000,t-180000).all()).results.map(r=>r.code);
       for (let i=0;i<dead.length;i+=20){const chunk=dead.slice(i,i+20),ph=chunk.map(()=>'?').join(',');await db.batch([db.prepare('DELETE FROM strokes WHERE code IN ('+ph+')').bind(...chunk),db.prepare('DELETE FROM msgs WHERE code IN ('+ph+')').bind(...chunk),db.prepare('DELETE FROM players WHERE code IN ('+ph+')').bind(...chunk),db.prepare('DELETE FROM rooms WHERE code IN ('+ph+')').bind(...chunk)]);await db.prepare('DELETE FROM aliases WHERE o IN ('+ph+') OR n IN ('+ph+')').bind(...chunk,...chunk).run();}
       await db.batch([db.prepare('DELETE FROM strokes WHERE code IN (SELECT code FROM rooms WHERE touched<?)').bind(old),db.prepare('DELETE FROM msgs WHERE code IN (SELECT code FROM rooms WHERE touched<?)').bind(old),db.prepare('DELETE FROM players WHERE code IN (SELECT code FROM rooms WHERE touched<?)').bind(old),db.prepare('DELETE FROM rooms WHERE touched<?').bind(old),db.prepare('DELETE FROM pend WHERE t<?').bind(old),db.prepare('DELETE FROM authtok WHERE t<?').bind(old)]);
       try{ await db.prepare("INSERT INTO stats(k,v) VALUES('cl',?) ON CONFLICT(k) DO UPDATE SET v=?").bind(t,t).run(); }catch(e){}
@@ -749,11 +762,9 @@ async function onRequest0(ctx) {
       }
       if (sess) { const p2 = await db.prepare('SELECT pid FROM players WHERE code=? AND uid=?').bind(code,sess.id).first(); if (p2) { await db.prepare('UPDATE players SET last_seen=? WHERE code=? AND pid=?').bind(now(),code,p2.pid).run(); return J({code,pid:p2.pid,rejoined:true,tok:await mkTok(env,code,p2.pid)}); } }
       if (b.bid) { const p3 = jbid; if (p3) { await db.prepare('UPDATE players SET last_seen=? WHERE code=? AND pid=?').bind(now(),code,p3.pid).run(); return J({code,pid:p3.pid,rejoined:true,tok:await mkTok(env,code,p3.pid)}); } }
-      if (room.pub===1 && b.via==='pub') {
-        const ppid=rid(10);
-        await db.prepare("INSERT OR REPLACE INTO pend(code,pid,name,t,status) VALUES(?,?,?,?,'w')").bind(code,ppid,cleanName(b.name),now()).run();
-        return J({pending:true,code,pid:ppid,tok:await mkTok(env,code,ppid)});
-      }
+      /* public rooms admit instantly: a player who taps a room in the public list goes straight in
+         (the host used to have to approve, and a host who was not watching left everyone waiting).
+         The pend/admit path stays for any room that is not public. */
       const cnt = jcnt;
       if (cnt.c >= 10) return J({error:'الغرفة مليانة (10 لاعبين)'},400);
       try{ const hr=await db.prepare('SELECT uid,bid FROM players WHERE code=? AND pid=?').bind(code,room.host).first(); const hid=hr&&(hr.uid||hr.bid), jid=(sess&&sess.id)||(!isTest&&b.bid?(''+b.bid).slice(0,40):''); if(hid&&jid){ const bk=await db.prepare('SELECT 1 x FROM blocks WHERE a=? AND b=?').bind(hid,jid).first(); if(bk) return J({error:'مش متاح تدخل الغرفة دي'},403); } }catch(e){}
@@ -1362,6 +1373,22 @@ async function bumpSeries(db, code) {
   arr.push(win.length === 1 ? win[0] : 'tie');
   if (arr.length > 30) arr = arr.slice(-30);
   await db.prepare('UPDATE rooms SET ser=? WHERE code=?').bind(JSON.stringify(arr), code).run();
+}
+
+/* Bots must not depend on a browser polling: a hidden or idle tab stops polling, and tick() only ran from
+   poll, so the bot sat silent and the round never ended. The host process calls this every few seconds.
+   It only touches rooms that hold a bot AND a human seen in the last 90s, and ticks them with the same
+   preloaded rows a poll would pass. */
+export async function botSweep(env){
+  const db=wrapDb(env.DB, env, null); const t=now();
+  const rows=(await db.prepare("SELECT code FROM rooms WHERE phase IN ('drawing','choosing') AND EXISTS(SELECT 1 FROM players p WHERE p.code=rooms.code AND p.bot=1) AND EXISTS(SELECT 1 FROM players h WHERE h.code=rooms.code AND (h.bot IS NULL OR h.bot=0) AND h.last_seen>?) LIMIT 30").bind(t-90000).all()).results||[];
+  let n=0;
+  for(const r of rows){ try{
+    const room=await db.prepare('SELECT * FROM rooms WHERE code=?').bind(r.code).first(); if(!room) continue;
+    const players=(await db.prepare(PLAYERS_SEL).bind(r.code).all()).results;
+    await tick(db, r.code, {room, players}, env); n++;
+  }catch(e){ console.error('botsweep', r.code, e&&e.message) } }
+  return n;
 }
 
 // returns true when it may have changed state (callers that preloaded room/players must then re-read)
