@@ -224,7 +224,12 @@ const server = http.createServer(async (req, res) => {
         return res.end(fs.readFileSync(f));
       }
     }
-    if (url.pathname === '/__dbg') { /* dev only: look inside the room object's own sqlite */
+    if (url.pathname === '/__dbg') {
+      /* dev only: look inside the room object's own sqlite. Closed unless STATS_KEY is set and
+         matches, so a public deployment never serves it: no key, no route. */
+      const _k = process.env.STATS_KEY || '';
+      const _g = url.searchParams.get('key') || String(req.headers['x-dg-key'] || '');
+      if (!_k || _g !== _k) { res.writeHead(404, { 'content-type': 'application/json' }); return res.end('{"error":"not found"}'); }
       const q = url.searchParams.get('q') || 'SELECT code,host,phase FROM rooms';
       const inst = getInst('__sql__', RoomDO);
       let out; try { out = inst.sqlite.prepare(q).all(); } catch (e) { out = { error: e.message }; }

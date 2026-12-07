@@ -32,6 +32,18 @@ no logs to tell you. The order that works:
 So every deploy costs about a minute of downtime. Deploy at a quiet hour (after
 midnight Cairo is what has worked), never during a game.
 
+## Routes that are not for the public
+
+`/__dbg` runs a SQL statement from the query string against the room object's own
+SQLite. It is closed on production: it answers 404 unless `STATS_KEY` is set on the
+service and the request carries it (`?key=...` or an `x-dg-key` header). `STATS_KEY`
+is not set on the Railway service, so the route is dead there and there is no way to
+reach it from outside. The `/api/stats`, `/api/sync` and `/api/sync-retry` routes use
+the same rule and are closed for the same reason.
+
+If you ever need the debug route, set `STATS_KEY` on the service, use it, then unset
+it again. Do not leave it set.
+
 ## Checks after a deploy
 
     curl -s https://dgdeploy-production.up.railway.app/api/top
